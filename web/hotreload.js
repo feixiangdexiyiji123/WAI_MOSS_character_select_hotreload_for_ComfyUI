@@ -10,12 +10,35 @@ const ROUTES = {
 const POLL_INTERVAL = 2000;
 const MISSING_CHARACTER = "⚠ 原角色已不存在，请重新选择";
 const MISSING_ACTION = "⚠ 原动作已不存在，请重新选择";
+const MISSING_OUTFIT = "⚠ 原服装已不存在，请重新选择";
+const MISSING_ACCESSORY = "⚠ 原装饰已不存在，请重新选择";
+const KIND_LABELS = { character: "角色", action: "动作", outfit: "服装", accessory: "装饰" };
 const RESERVED_SELECTIONS = new Set(["skip", "random"]);
+const WIDGET_LABELS = {
+	seed: "随机种子",
+	character: "角色",
+	action: "动作",
+	workflow_control: "工作流控制",
+	add_nsfw: "加入 NSFW 内容",
+	outfit: "服装（可替换）",
+	accessory: "装饰（可替换）",
+};
+const WIDGET_TOOLTIPS = {
+	seed: "仅在角色、动作、服装或装饰选择 random 时显示；同一种子会得到相同结果。",
+	character: "选择固定身份；random 为按种子随机，skip 为不指定角色。",
+	action: "选择动作长句；random 为按种子随机，skip 为不指定动作。",
+	workflow_control: "开启时继续执行工作流；关闭时只预览随机选择结果，并在控制门处停止。",
+	add_nsfw: "开启后会在提示词中加入 settings.json 的 NSFW 片段。",
+	outfit: "选择可替换服装；skip 为不指定，random 为按同一种子随机。",
+	accessory: "选择可替换装饰；skip 为不指定，random 为按同一种子随机。",
+};
 
 const state = {
 	nodes: new Set(),
 	characters: [],
 	actions: [],
+	outfits: [],
+	accessories: [],
 	images: {},
 	promptVersion: "",
 	previewVersion: "",
@@ -57,10 +80,10 @@ function notifyNodesPreviewChanged() {
 	}
 }
 
-function showWarningToast(characterMissing, actionMissing) {
-	const details = [];
-	if (characterMissing) details.push("原先选中的角色已不存在，请重新选择。");
-	if (actionMissing) details.push("原先选中的动作已不存在，请重新选择。");
+function showWarningToast(missingFlags) {
+	const details = Object.entries(KIND_LABELS)
+		.filter(([kind]) => missingFlags?.[kind])
+		.map(([, label]) => `原先选中的${label}已不存在，请重新选择。`);
 	if (!details.length) return;
 
 	const toast = app.extensionManager?.toast;
@@ -71,8 +94,8 @@ function showWarningToast(characterMissing, actionMissing) {
 			detail: details.join(" "),
 		});
 	} catch {
-		// Toast support differs between ComfyUI frontend versions. The node
-		// still displays a visible warning option in the dropdown.
+		// 不同版本的 ComfyUI 前端对 Toast 的支持有差异；
+		// 即使 Toast 不可用，节点下拉框里仍会显示醒目的缺失提示。
 	}
 }
 
@@ -123,6 +146,12 @@ async function syncCatalog(force = false) {
 				: [];
 			state.actions = Array.isArray(options.actions)
 				? options.actions
+				: [];
+			state.outfits = Array.isArray(options.outfits)
+				? options.outfits
+				: [];
+			state.accessories = Array.isArray(options.accessories)
+				? options.accessories
 				: [];
 			state.optionsLoaded = true;
 			state.promptVersion = options.version ?? version.version ?? "";
@@ -205,8 +234,21 @@ app.registerExtension({
 			});
 			this.imageWidget = imageWidget;
 
+			// 用中文显示节点参数名和说明，同时保留内部参数名不变，
+			// 这样已有工作流的参数映射不会受影响。
+			for (const widget of this.widgets ?? []) {
+				if (WIDGET_LABELS[widget.name]) widget.label = WIDGET_LABELS[widget.name];
+				if (WIDGET_TOOLTIPS[widget.name]) {
+					widget.tooltip = WIDGET_TOOLTIPS[widget.name];
+					widget.options = widget.options || {};
+					widget.options.tooltip = WIDGET_TOOLTIPS[widget.name];
+				}
+			}
+
 			const characterWidget = this.widgets.find((w) => w.name === "character");
 			const actionWidget = this.widgets.find((w) => w.name === "action");
+			const outfitWidget = this.widgets.find((w) => w.name === "outfit");
+			const accessoryWidget = this.widgets.find((w) => w.name === "accessory");
 			if (!characterWidget || !actionWidget) return result;
 
 			const cleanChoices = (values) =>
@@ -215,7 +257,9 @@ app.registerExtension({
 							(value) =>
 								typeof value === "string" &&
 								value !== MISSING_CHARACTER &&
-								value !== MISSING_ACTION
+								value !== MISSING_ACTION &&
+								value !== MISSING_OUTFIT &&
+								value !== MISSING_ACCESSORY
 					  )
 					: [];
 
@@ -225,12 +269,19 @@ app.registerExtension({
 			let actionChoices = state.optionsLoaded
 				? [...state.actions]
 				: cleanChoices(actionWidget.options?.values);
+			let outfitChoices = state.optionsLoaded
+				? [...state.outfits]
+				: cleanChoices(outfitWidget?.options?.values);
+			let accessoryChoices = state.optionsLoaded
+				? [...state.accessories]
+				: cleanChoices(accessoryWidget?.options?.values);
 
 			const updateSeedVisibility = () => {
 				const seedWidget = node.widgets.find((w) => w.name === "seed");
 				const controlWidget = node.widgets.find((w) => w.name === "control_after_generate");
-				const showSeed =
-					characterWidget.value === "random" || actionWidget.value === "random";
+				const showSeed = [characterWidget, actionWidget, outfitWidget, accessoryWidget].some(
+					(widget) => widget?.value === "random"
+				);
 				if (seedWidget) seedWidget.hidden = !showSeed;
 				if (controlWidget) controlWidget.hidden = !showSeed;
 				node.setDirtyCanvas(true, true);
@@ -293,7 +344,7 @@ app.registerExtension({
 						widget.value = missingLabel;
 						missingFlags[kind] = true;
 						console.warn(
-							`[WAI_MOSS_HOT] 原${kind === "character" ? "角色" : "动作"}「${current}」已不存在，要求重新选择。`
+							`[WAI_MOSS_HOT] 原${KIND_LABELS[kind] ?? kind}「${current}」已不存在，要求重新选择。`
 						);
 					}
 				}
@@ -330,13 +381,13 @@ app.registerExtension({
 
 			const charSlider = createSlider(
 				"moss_character_index",
-				"Character Index",
+				"角色序号",
 				characterWidget,
 				() => characterChoices
 			);
 			const actSlider = createSlider(
 				"moss_action_index",
-				"Action Index",
+				"动作序号",
 				actionWidget,
 				() => actionChoices
 			);
@@ -385,10 +436,35 @@ app.registerExtension({
 				updateSeedVisibility();
 			};
 
+			if (outfitWidget) {
+				outfitWidget.callback = () => {
+					if (
+						outfitChoices.includes(outfitWidget.value) ||
+						RESERVED_SELECTIONS.has(outfitWidget.value)
+					) {
+						restoreWidgetChoices(outfitWidget, outfitChoices);
+					}
+					updateSeedVisibility();
+				};
+			}
+			if (accessoryWidget) {
+				accessoryWidget.callback = () => {
+					if (
+						accessoryChoices.includes(accessoryWidget.value) ||
+						RESERVED_SELECTIONS.has(accessoryWidget.value)
+					) {
+						restoreWidgetChoices(accessoryWidget, accessoryChoices);
+					}
+					updateSeedVisibility();
+				};
+			}
+
 			const applyOptions = () => {
 				if (state.optionsLoaded) {
 					characterChoices = [...state.characters];
 					actionChoices = [...state.actions];
+					outfitChoices = [...state.outfits];
+					accessoryChoices = [...state.accessories];
 				}
 
 				if (charSlider?.options) {
@@ -400,7 +476,12 @@ app.registerExtension({
 					actSlider.options.max = Math.max(0, actionChoices.length - 1);
 				}
 
-				const missingFlags = { character: false, action: false };
+				const missingFlags = {
+					character: false,
+					action: false,
+					outfit: false,
+					accessory: false,
+				};
 				applyChoices(
 					characterWidget,
 					characterChoices,
@@ -415,12 +496,30 @@ app.registerExtension({
 					"action",
 					missingFlags
 				);
+				if (outfitWidget) {
+					applyChoices(
+						outfitWidget,
+						outfitChoices,
+						MISSING_OUTFIT,
+						"outfit",
+						missingFlags
+					);
+				}
+				if (accessoryWidget) {
+					applyChoices(
+						accessoryWidget,
+						accessoryChoices,
+						MISSING_ACCESSORY,
+						"accessory",
+						missingFlags
+					);
+				}
 
 				syncDropdown(characterWidget.value, charSlider, characterChoices);
 				syncDropdown(actionWidget.value, actSlider, actionChoices);
 				updatePreview();
 				updateSeedVisibility();
-				showWarningToast(missingFlags.character, missingFlags.action);
+				showWarningToast(missingFlags);
 				node.setDirtyCanvas(true, true);
 			};
 
@@ -443,6 +542,14 @@ app.registerExtension({
 					actionWidget.value = message.selected_action[0];
 					restoreWidgetChoices(actionWidget, actionChoices);
 					syncDropdown(actionWidget.value, actSlider, actionChoices);
+				}
+				if (message?.selected_outfit && outfitWidget?.value === "random") {
+					outfitWidget.value = message.selected_outfit[0];
+					restoreWidgetChoices(outfitWidget, outfitChoices);
+				}
+				if (message?.selected_accessory && accessoryWidget?.value === "random") {
+					accessoryWidget.value = message.selected_accessory[0];
+					restoreWidgetChoices(accessoryWidget, accessoryChoices);
 				}
 				updateSeedVisibility();
 			};

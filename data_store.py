@@ -1,4 +1,4 @@
-"""Thread-safe JSON data store with atomic, last-good snapshot hot reload."""
+"""线程安全的 JSON 数据仓库：原子更新，并在热加载失败时保留上一份有效快照。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ PROMPT_FILES = {
     "characters": "character_prompts.json",
     "actions": "action_zh_CN.json",
     "anchors": "character_anchors.json",
+    "outfits": "outfits.json",
+    "accessories": "accessories.json",
 }
 PREVIEW_FILE = "character_previews.json"
 
@@ -31,15 +33,31 @@ DEFAULT_SETTINGS = {
 _UNSET = object()
 
 
+def _named_choices(mapping: Mapping[str, str]) -> tuple[str, ...]:
+    return (
+        *RESERVED_SELECTIONS,
+        *(name for name in mapping if name not in RESERVED_SELECTIONS),
+    )
+
+
 @dataclass(frozen=True)
 class PromptSnapshot:
     settings: Mapping[str, Any]
     characters: Mapping[str, str]
     actions: Mapping[str, str]
     anchors: Mapping[str, str]
+    outfits: Mapping[str, str]
+    accessories: Mapping[str, str]
     character_choices: tuple[str, ...]
     action_choices: tuple[str, ...]
+    outfit_choices: tuple[str, ...]
+    accessory_choices: tuple[str, ...]
     version: str
+
+    @property
+    def identities(self) -> Mapping[str, str]:
+        """固定身份特征；为兼容旧代码仍通过 characters 字段提供。"""
+        return self.characters
 
     @property
     def character_names(self) -> tuple[str, ...]:
@@ -50,6 +68,16 @@ class PromptSnapshot:
     @property
     def action_names(self) -> tuple[str, ...]:
         return tuple(name for name in self.actions if name not in RESERVED_SELECTIONS)
+
+    @property
+    def outfit_names(self) -> tuple[str, ...]:
+        return tuple(name for name in self.outfits if name not in RESERVED_SELECTIONS)
+
+    @property
+    def accessory_names(self) -> tuple[str, ...]:
+        return tuple(
+            name for name in self.accessories if name not in RESERVED_SELECTIONS
+        )
 
 
 def _stat_signature(path: Path) -> dict[str, Any]:
@@ -95,15 +123,22 @@ def _normalize_prompt_payload(name: str, filename: str, payload: Any) -> dict[st
             if key in payload and not isinstance(payload[key], str):
                 raise ValueError(f"{filename}: 字段 {key!r} 必须是字符串")
         return {**DEFAULT_SETTINGS, **payload}
-    return _validate_text_map(payload, filename)
+
+    result = _validate_text_map(payload, filename)
+    if name in {"outfits", "accessories"}:
+        reserved = sorted(key for key in result if key in RESERVED_SELECTIONS)
+        if reserved:
+            raise ValueError(
+                f"{filename}: 保留名称不能作为预设键: {', '.join(reserved)}"
+            )
+    return result
 
 
 class PromptDataStore:
-    """Owns the currently valid prompt data and preview snapshots.
+    """保存当前有效的提示词数据与预览快照。
 
-    A file is parsed again only when its (mtime_ns, size) signature changes.
-    A failed parse leaves the previous valid snapshot active. The next change
-    to the file triggers another parse attempt.
+    仅当文件的修改时间或大小发生变化时才重新解析。解析失败会继续使用上一份
+    有效快照，等文件下一次变化后再重试。
     """
 
     def __init__(self, base_dir: str | Path | None = None):
@@ -117,6 +152,8 @@ class PromptDataStore:
             "characters": {},
             "actions": {},
             "anchors": {},
+            "outfits": {},
+            "accessories": {},
         }
         self._attempted_prompt_signatures: dict[str, dict[str, Any]] = {}
         self._loaded_prompt_signatures: dict[str, dict[str, Any]] = {}
@@ -135,19 +172,19 @@ class PromptDataStore:
     def _make_prompt_snapshot(self) -> PromptSnapshot:
         characters = self._data["characters"]
         actions = self._data["actions"]
+        outfits = self._data["outfits"]
+        accessories = self._data["accessories"]
         return PromptSnapshot(
             settings=self._data["settings"],
             characters=characters,
             actions=actions,
             anchors=self._data["anchors"],
-            character_choices=(
-                *RESERVED_SELECTIONS,
-                *(name for name in characters if name not in RESERVED_SELECTIONS),
-            ),
-            action_choices=(
-                *RESERVED_SELECTIONS,
-                *(name for name in actions if name not in RESERVED_SELECTIONS),
-            ),
+            outfits=outfits,
+            accessories=accessories,
+            character_choices=_named_choices(characters),
+            action_choices=_named_choices(actions),
+            outfit_choices=_named_choices(outfits),
+            accessory_choices=_named_choices(accessories),
             version=self._prompt_version,
         )
 
@@ -164,7 +201,7 @@ class PromptDataStore:
         print(f"{LOG_PREFIX} 保留上一份有效 {filename}: {exc}")
 
     def refresh_prompts(self) -> PromptSnapshot:
-        """Reload changed prompt files and return a consistent snapshot."""
+        """重新加载发生变化的提示词文件，并返回一致的快照。"""
         with self._prompt_lock:
             new_data = dict(self._data)
             changed = False
@@ -175,9 +212,8 @@ class PromptDataStore:
                 if self._attempted_prompt_signatures.get(name, _UNSET) == signature:
                     continue
 
-                # Record the attempted signature before parsing. If the file is
-                # mid-write and invalid, do not retry every poll; wait for the
-                # next file change and keep the last-good data meanwhile.
+                # 先记录本次尝试的签名。若文件正好写到一半而解析失败，
+                # 不必每次轮询都重试；等下一次文件变化即可，同时保留上一份有效数据。
                 self._attempted_prompt_signatures[name] = signature
                 try:
                     if not signature.get("exists"):
@@ -204,7 +240,7 @@ class PromptDataStore:
             return self._prompt_snapshot
 
     def refresh_previews(self) -> tuple[str, Mapping[str, str]]:
-        """Reload previews only when needed; keep last-good data on failure."""
+        """按需重新加载预览图；失败时保留上一份有效数据。"""
         with self._preview_lock:
             path = self.base_dir / PREVIEW_FILE
             signature = _stat_signature(path)
@@ -250,6 +286,8 @@ class PromptDataStore:
             "preview_version": preview_version,
             "characters": list(snapshot.character_choices),
             "actions": list(snapshot.action_choices),
+            "outfits": list(snapshot.outfit_choices),
+            "accessories": list(snapshot.accessory_choices),
         }
 
     def get_characters(self) -> Mapping[str, str]:
