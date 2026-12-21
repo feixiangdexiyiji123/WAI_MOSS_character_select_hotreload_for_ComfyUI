@@ -27,6 +27,62 @@ def _error_payload(prefix: str, exc: Exception) -> dict[str, str]:
     return {"error": str(exc)}
 
 
+def _to_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return default
+
+
+def _build_preview_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """用与正式出图完全相同的解析逻辑生成只读提示词预览。"""
+    try:
+        seed = int(payload.get("seed", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("预览种子格式错误。") from exc
+
+    snapshot = PROMPT_STORE.snapshot()
+    selection = resolve_prompt(
+        snapshot,
+        seed,
+        str(payload.get("character", "random")),
+        str(payload.get("action", "random")),
+        str(payload.get("outfit", "skip")),
+        str(payload.get("accessory", "skip")),
+        _to_bool(payload.get("workflow_control"), True),
+        _to_bool(payload.get("add_nsfw"), False),
+    )
+    return {
+        "positive_prompt": selection.positive_prompt,
+        "negative_prompt": selection.negative_prompt,
+        "resolved": {
+            "character": selection.character,
+            "action": selection.action,
+            "outfit": selection.outfit,
+            "accessory": selection.accessory,
+        },
+        "gate_passthrough": selection.gate_passthrough,
+        "version": snapshot.version,
+    }
+
+
+@PromptServer.instance.routes.post(f"{ROUTE_PREFIX}/preview-prompt")
+async def preview_prompt_handler(request):
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        result = await asyncio.to_thread(_build_preview_payload, payload)
+        return _json_no_store(result)
+    except ValueError as exc:
+        return _json_no_store({"error": str(exc)}, status=400)
+    except Exception as exc:
+        return _json_no_store(_error_payload("生成提示词预览失败", exc), status=500)
+
+
 @PromptServer.instance.routes.get(f"{ROUTE_PREFIX}/get-version")
 async def get_version_handler(request):
     try:
@@ -68,6 +124,7 @@ class MossPromptSelector:
 
     DESCRIPTION = (
         "选择角色、动作、服装和装饰，生成适用于 MOSS 的长句正向与负向提示词；"
+        "界面把动作拆成“有衣物 / 无衣物”两个下拉框，选定其中一类具体动作后另一个不生效且不可选；"
         "支持 JSON 热加载、随机选择和旧工作流兼容。"
     )
 
@@ -99,7 +156,7 @@ class MossPromptSelector:
                     {
                         "default": "random",
                         "label": "动作",
-                        "tooltip": "选择动作长句；random 为按种子随机，skip 为不指定动作。",
+                        "tooltip": "动作按有无衣物拆成两个下拉框；选定其中一个具体动作后另一个不可选择；random 为按种子随机，skip 为不指定动作。",
                     },
                 ),
                 "workflow_control": (

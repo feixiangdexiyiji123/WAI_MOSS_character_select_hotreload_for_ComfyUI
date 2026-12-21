@@ -15,6 +15,7 @@ PROMPT_FILES = {
     "settings": "settings.json",
     "characters": "character_prompts.json",
     "actions": "action_zh_CN.json",
+    "action_clothing": "action_clothing.json",
     "anchors": "character_anchors.json",
     "outfits": "outfits.json",
     "accessories": "accessories.json",
@@ -45,6 +46,7 @@ class PromptSnapshot:
     settings: Mapping[str, Any]
     characters: Mapping[str, str]
     actions: Mapping[str, str]
+    action_clothing: Mapping[str, str]
     anchors: Mapping[str, str]
     outfits: Mapping[str, str]
     accessories: Mapping[str, str]
@@ -115,6 +117,25 @@ def _validate_text_map(payload: Any, filename: str) -> dict[str, str]:
     return payload
 
 
+def _classify_actions(
+    actions: Mapping[str, str], clothing: Mapping[str, list[str]]
+) -> dict[str, str]:
+    """把当前动作库映射为“有衣物/无衣物”两类；未列出的新动作默认归入无衣物。"""
+    clothed = set(clothing.get("有衣物", ()))
+    unclothed = set(clothing.get("无衣物", ()))
+    result: dict[str, str] = {}
+    for name in actions:
+        if name in RESERVED_SELECTIONS:
+            continue
+        if name in clothed:
+            result[name] = "有衣物"
+        elif name in unclothed:
+            result[name] = "无衣物"
+        else:
+            result[name] = "无衣物"
+    return result
+
+
 def _normalize_prompt_payload(name: str, filename: str, payload: Any) -> dict[str, Any]:
     if name == "settings":
         if not isinstance(payload, dict):
@@ -123,6 +144,39 @@ def _normalize_prompt_payload(name: str, filename: str, payload: Any) -> dict[st
             if key in payload and not isinstance(payload[key], str):
                 raise ValueError(f"{filename}: 字段 {key!r} 必须是字符串")
         return {**DEFAULT_SETTINGS, **payload}
+
+    if name == "action_clothing":
+        if not isinstance(payload, dict):
+            raise ValueError(f"{filename}: 顶层必须是 JSON 对象")
+        allowed_groups = ("有衣物", "无衣物")
+        unknown_groups = sorted(set(payload) - set(allowed_groups))
+        if unknown_groups:
+            raise ValueError(
+                f"{filename}: 未知分类 {', '.join(repr(group) for group in unknown_groups)}"
+            )
+
+        result_groups: dict[str, list[str]] = {}
+        seen: dict[str, str] = {}
+        for group in allowed_groups:
+            names = payload.get(group, [])
+            if not isinstance(names, list) or any(
+                not isinstance(name, str) or not name for name in names
+            ):
+                raise ValueError(f"{filename}: 分类 {group!r} 必须是动作名称列表")
+            reserved = sorted(name for name in names if name in RESERVED_SELECTIONS)
+            if reserved:
+                raise ValueError(
+                    f"{filename}: 保留名称不能作为动作分类: {', '.join(reserved)}"
+                )
+            for name in names:
+                if name in seen:
+                    raise ValueError(
+                        f"{filename}: 动作 {name!r} 同时出现在 "
+                        f"{seen[name]!r} 与 {group!r}"
+                    )
+                seen[name] = group
+            result_groups[group] = list(names)
+        return result_groups
 
     result = _validate_text_map(payload, filename)
     if name in {"outfits", "accessories"}:
@@ -151,6 +205,7 @@ class PromptDataStore:
             "settings": dict(DEFAULT_SETTINGS),
             "characters": {},
             "actions": {},
+            "action_clothing": {"有衣物": [], "无衣物": []},
             "anchors": {},
             "outfits": {},
             "accessories": {},
@@ -172,12 +227,14 @@ class PromptDataStore:
     def _make_prompt_snapshot(self) -> PromptSnapshot:
         characters = self._data["characters"]
         actions = self._data["actions"]
+        action_clothing = _classify_actions(actions, self._data["action_clothing"])
         outfits = self._data["outfits"]
         accessories = self._data["accessories"]
         return PromptSnapshot(
             settings=self._data["settings"],
             characters=characters,
             actions=actions,
+            action_clothing=action_clothing,
             anchors=self._data["anchors"],
             outfits=outfits,
             accessories=accessories,
@@ -286,6 +343,7 @@ class PromptDataStore:
             "preview_version": preview_version,
             "characters": list(snapshot.character_choices),
             "actions": list(snapshot.action_choices),
+            "action_clothing": dict(snapshot.action_clothing),
             "outfits": list(snapshot.outfit_choices),
             "accessories": list(snapshot.accessory_choices),
         }
