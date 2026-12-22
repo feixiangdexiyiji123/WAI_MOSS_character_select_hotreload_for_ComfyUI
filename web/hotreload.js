@@ -456,8 +456,57 @@ app.registerExtension({
 					actionWidget.value = nextValue;
 					actionWidget.callback?.(nextValue, null, node, null, null);
 				});
-				row.append(label, select);
-				return { row, label, select };
+
+				// 恢复旧版原生下拉框的左右箭头切换：当前组内循环切换，跳过的选项
+				// （例如被锁定的另一组）不会被选中。
+				const buttonStyle =
+					"flex:0 0 26px;height:28px;box-sizing:border-box;padding:0;" +
+					"background:#1f1f1f;color:#eee;border:1px solid #5a5a5a;border-radius:4px;" +
+					"font-size:12px;line-height:1;cursor:pointer;";
+				const stepAction = (delta) => {
+					if (select.disabled) return;
+					const options = [...select.options];
+					if (!options.length) return;
+					let index = options.findIndex(
+						(option) => option.value === select.value
+					);
+					if (index === -1) index = 0;
+					for (let offset = 1; offset <= options.length; offset += 1) {
+						const next =
+							(index + delta * offset + options.length * 2) %
+							options.length;
+						if (options[next].disabled) continue;
+						select.value = options[next].value;
+						select.dispatchEvent(new Event("change", { bubbles: true }));
+						return;
+					}
+				};
+				const createStepButton = (delta, symbol, title) => {
+					const button = document.createElement("button");
+					button.type = "button";
+					button.textContent = symbol;
+					button.title = title;
+					button.setAttribute("aria-label", title);
+					button.style.cssText = buttonStyle;
+					button.addEventListener("click", (event) => {
+						event.preventDefault();
+						stepAction(delta);
+					});
+					return button;
+				};
+				const prevButton = createStepButton(
+					-1,
+					"◀",
+					`向左切换${group}动作`
+				);
+				const nextButton = createStepButton(
+					1,
+					"▶",
+					`向右切换${group}动作`
+				);
+
+				row.append(label, prevButton, select, nextButton);
+				return { row, label, select, prevButton, nextButton };
 			};
 			const actionSelectRows = Object.fromEntries(
 				ACTION_GROUPS.map((group) => [group, createActionSelectRow(group)])
@@ -652,7 +701,8 @@ app.registerExtension({
 						: null;
 
 				for (const group of ACTION_GROUPS) {
-					const { label, select } = actionSelectRows[group];
+					const { label, select, prevButton, nextButton } =
+						actionSelectRows[group];
 					const isBlocked = group === blockedGroup;
 					const names = actionNamesInGroup(group);
 					select.replaceChildren();
@@ -687,6 +737,12 @@ app.registerExtension({
 						select.append(option);
 					}
 					select.disabled = isBlocked;
+					prevButton.disabled = isBlocked;
+					nextButton.disabled = isBlocked;
+					prevButton.style.opacity = isBlocked ? "0.35" : "1";
+					nextButton.style.opacity = isBlocked ? "0.35" : "1";
+					prevButton.style.cursor = isBlocked ? "not-allowed" : "pointer";
+					nextButton.style.cursor = isBlocked ? "not-allowed" : "pointer";
 					select.value = value;
 					select.title = isBlocked
 						? `已选「${category}」动作，${group}动作当前不可选择`
