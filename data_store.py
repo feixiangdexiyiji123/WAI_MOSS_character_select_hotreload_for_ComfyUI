@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,11 +15,15 @@ LOG_PREFIX = "[WAI_MOSS_HOT]"
 PROMPT_FILES = {
     "settings": "settings.json",
     "characters": "character_prompts.json",
+    "character_versions": "character_versions.json",
     "actions": "action_zh_CN.json",
+    "action_versions": "action_versions.json",
     "action_clothing": "action_clothing.json",
     "anchors": "character_anchors.json",
     "outfits": "outfits.json",
+    "outfit_versions": "outfit_versions.json",
     "accessories": "accessories.json",
+    "accessory_versions": "accessory_versions.json",
 }
 PREVIEW_FILE = "character_previews.json"
 
@@ -45,11 +50,15 @@ def _named_choices(mapping: Mapping[str, str]) -> tuple[str, ...]:
 class PromptSnapshot:
     settings: Mapping[str, Any]
     characters: Mapping[str, str]
+    character_versions: Mapping[str, int]
     actions: Mapping[str, str]
+    action_versions: Mapping[str, int]
     action_clothing: Mapping[str, str]
     anchors: Mapping[str, str]
     outfits: Mapping[str, str]
+    outfit_versions: Mapping[str, int]
     accessories: Mapping[str, str]
+    accessory_versions: Mapping[str, int]
     character_choices: tuple[str, ...]
     action_choices: tuple[str, ...]
     outfit_choices: tuple[str, ...]
@@ -117,17 +126,50 @@ def _validate_text_map(payload: Any, filename: str) -> dict[str, str]:
     return payload
 
 
+def _validate_version_map(payload: Any, filename: str) -> dict[str, int]:
+    if not isinstance(payload, dict):
+        raise ValueError(f"{filename}: 顶层必须是 JSON 对象")
+    result: dict[str, int] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{filename}: 键必须是非空字符串")
+        if key in RESERVED_SELECTIONS:
+            raise ValueError(f"{filename}: 保留名称不能带版本号: {key!r}")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{filename}: 版本号必须是大于等于 1 的整数: {key!r}")
+        result[key] = value
+    return result
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _classify_actions(
     actions: Mapping[str, str], clothing: Mapping[str, list[str]]
 ) -> dict[str, str]:
-    """把当前动作库映射为“有衣物/无衣物”两类；未列出的新动作默认归入无衣物。"""
+    """把当前动作库映射为“有衣物/无衣物/SFW”三类；未列出的新动作默认归入无衣物。"""
     clothed = set(clothing.get("有衣物", ()))
     unclothed = set(clothing.get("无衣物", ()))
+    sfw = set(clothing.get("SFW", ()))
     result: dict[str, str] = {}
     for name in actions:
         if name in RESERVED_SELECTIONS:
             continue
-        if name in clothed:
+        if name in sfw:
+            result[name] = "SFW"
+        elif name in clothed:
             result[name] = "有衣物"
         elif name in unclothed:
             result[name] = "无衣物"
@@ -145,10 +187,18 @@ def _normalize_prompt_payload(name: str, filename: str, payload: Any) -> dict[st
                 raise ValueError(f"{filename}: 字段 {key!r} 必须是字符串")
         return {**DEFAULT_SETTINGS, **payload}
 
+    if name in {
+        "character_versions",
+        "action_versions",
+        "outfit_versions",
+        "accessory_versions",
+    }:
+        return _validate_version_map(payload, filename)
+
     if name == "action_clothing":
         if not isinstance(payload, dict):
             raise ValueError(f"{filename}: 顶层必须是 JSON 对象")
-        allowed_groups = ("有衣物", "无衣物")
+        allowed_groups = ("有衣物", "无衣物", "SFW")
         unknown_groups = sorted(set(payload) - set(allowed_groups))
         if unknown_groups:
             raise ValueError(
@@ -204,11 +254,15 @@ class PromptDataStore:
         self._data: dict[str, Any] = {
             "settings": dict(DEFAULT_SETTINGS),
             "characters": {},
+            "character_versions": {},
             "actions": {},
-            "action_clothing": {"有衣物": [], "无衣物": []},
+            "action_versions": {},
+            "action_clothing": {"有衣物": [], "无衣物": [], "SFW": []},
             "anchors": {},
             "outfits": {},
+            "outfit_versions": {},
             "accessories": {},
+            "accessory_versions": {},
         }
         self._attempted_prompt_signatures: dict[str, dict[str, Any]] = {}
         self._loaded_prompt_signatures: dict[str, dict[str, Any]] = {}
@@ -233,17 +287,55 @@ class PromptDataStore:
         return PromptSnapshot(
             settings=self._data["settings"],
             characters=characters,
+            character_versions=self._data["character_versions"],
             actions=actions,
+            action_versions=self._data["action_versions"],
             action_clothing=action_clothing,
             anchors=self._data["anchors"],
             outfits=outfits,
+            outfit_versions=self._data["outfit_versions"],
             accessories=accessories,
+            accessory_versions=self._data["accessory_versions"],
             character_choices=_named_choices(characters),
             action_choices=_named_choices(actions),
             outfit_choices=_named_choices(outfits),
             accessory_choices=_named_choices(accessories),
             version=self._prompt_version,
         )
+
+    def _reconcile_versions(self, new_data: dict[str, Any]) -> None:
+        """给新增条目分配下一版本号，并清理已删除条目的旧版本记录。"""
+        pairs = (
+            ("characters", "character_versions", "character_versions.json"),
+            ("actions", "action_versions", "action_versions.json"),
+            ("outfits", "outfit_versions", "outfit_versions.json"),
+            ("accessories", "accessory_versions", "accessory_versions.json"),
+        )
+        for entries_key, versions_key, filename in pairs:
+            entries = new_data.get(entries_key, {})
+            names = [name for name in entries if name not in RESERVED_SELECTIONS]
+            current = dict(new_data.get(versions_key, {}))
+            cleaned = {name: current[name] for name in names if name in current}
+            missing = [name for name in names if name not in current]
+            dirty = len(cleaned) != len(current)
+            if missing:
+                next_version = max(cleaned.values(), default=0) + 1
+                for name in missing:
+                    cleaned[name] = next_version
+                dirty = True
+            if not dirty:
+                continue
+
+            path = self.base_dir / filename
+            try:
+                _write_json_atomic(path, cleaned)
+            except OSError as exc:
+                print(f"{LOG_PREFIX} 写入 {filename} 失败（本次仅在内存中使用新版本号）: {exc}")
+            new_data[versions_key] = cleaned
+            signature = _stat_signature(path)
+            if signature.get("exists"):
+                self._attempted_prompt_signatures[versions_key] = signature
+                self._loaded_prompt_signatures[versions_key] = signature
 
     def _log_error_once(self, key: str, signature: Any, exc: Exception) -> None:
         marker = (
@@ -288,6 +380,7 @@ class PromptDataStore:
                 changed = True
 
             if changed:
+                self._reconcile_versions(new_data)
                 self._data = new_data
                 self._prompt_version = _version_from_signatures(
                     self._loaded_prompt_signatures
@@ -342,10 +435,14 @@ class PromptDataStore:
             "version": snapshot.version,
             "preview_version": preview_version,
             "characters": list(snapshot.character_choices),
+            "character_versions": dict(snapshot.character_versions),
             "actions": list(snapshot.action_choices),
+            "action_versions": dict(snapshot.action_versions),
             "action_clothing": dict(snapshot.action_clothing),
             "outfits": list(snapshot.outfit_choices),
+            "outfit_versions": dict(snapshot.outfit_versions),
             "accessories": list(snapshot.accessory_choices),
+            "accessory_versions": dict(snapshot.accessory_versions),
         }
 
     def get_characters(self) -> Mapping[str, str]:
